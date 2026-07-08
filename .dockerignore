@@ -1,0 +1,13 @@
+.git
+.gitignore
+.vscode
+__pycache__/
+*.py[cod]
+dashboard/node_modules/
+dashboard/dist/
+node_modules/
+dist/
+build/
+*.log
+.DS_Store
+tests/__pycache__/

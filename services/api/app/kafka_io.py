@@ -3,13 +3,14 @@ import json
 import os
 import uuid
 
-from aiokafka import AIOKafkaConsumer, AIOKafkaProducer
+from aiokafka import AIOKafkaConsumer
+from shared_runtime.kafka_json_producer import KafkaJsonProducer
 
 from .constants import EVENTS_TOPIC, ORDERS_TOPIC
 
 KAFKA_BOOTSTRAP = os.environ.get("KAFKA_BOOTSTRAP", "kafka:9092")
 
-producer: AIOKafkaProducer | None = None
+producer = KafkaJsonProducer(KAFKA_BOOTSTRAP)
 
 
 class Broadcaster:
@@ -39,24 +40,23 @@ broadcaster = Broadcaster()
 
 
 async def init_producer():
-    global producer
-    producer = AIOKafkaProducer(
-        bootstrap_servers=KAFKA_BOOTSTRAP,
-        value_serializer=lambda v: json.dumps(v).encode(),
-        key_serializer=lambda k: k.encode(),
-    )
     await producer.start()
 
 
 async def close_producer():
-    if producer:
-        await producer.stop()
+    await producer.stop()
+
+
+def producer_is_ready() -> bool:
+    return producer.is_ready()
+
+
+async def send_message(topic: str, key: str, payload: dict):
+    await producer.send(topic, key, payload)
 
 
 async def enqueue_order_job(order_id: str, thread_id: str | None = None):
-    await producer.send_and_wait(
-        ORDERS_TOPIC, {"order_id": order_id, "thread_id": thread_id or order_id}, key=order_id
-    )
+    await send_message(ORDERS_TOPIC, order_id, {"order_id": order_id, "thread_id": thread_id or order_id})
 
 
 async def consume_events_forever():

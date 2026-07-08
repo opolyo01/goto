@@ -2,6 +2,7 @@ import asyncio
 import os
 import random
 import time
+import uuid
 from contextlib import asynccontextmanager
 
 import httpx
@@ -46,8 +47,10 @@ state = LoadState()
 
 
 def random_order() -> dict:
+    order_id = str(uuid.uuid4())
     items = [dict(random.choice(MENU), qty=random.randint(1, 3)) for _ in range(random.randint(1, 4))]
     return {
+        "id": order_id,
         "customerId": f"customer-{random.randint(1, 5000)}",
         "restaurantId": random.choice(RESTAURANTS),
         "items": items,
@@ -63,7 +66,12 @@ async def generator_loop():
             interval = 1.0 / state.effective_rate()
             start = time.monotonic()
             try:
-                resp = await client.post(f"{API_URL}/orders", json=random_order())
+                order = random_order()
+                resp = await client.post(
+                    f"{API_URL}/orders",
+                    json=order,
+                    headers={"Idempotency-Key": order["id"]},
+                )
                 if resp.status_code >= 400:
                     state.total_errors += 1
                 else:

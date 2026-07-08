@@ -8,3 +8,5 @@ npm-debug.log*
 dashboard/node_modules/
 dashboard/dist/
 *.tsbuildinfo
+__pycache__/
+*.py[cod]

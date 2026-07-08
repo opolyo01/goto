@@ -41,3 +41,25 @@ CREATE TABLE IF NOT EXISTS order_events (
 
 CREATE INDEX IF NOT EXISTS idx_order_events_order_id ON order_events (order_id);
 CREATE INDEX IF NOT EXISTS idx_order_events_created_at ON order_events (created_at);
+
+CREATE TABLE IF NOT EXISTS order_requests (
+    idempotency_key TEXT PRIMARY KEY,
+    request_hash    TEXT NOT NULL,
+    order_id        UUID NOT NULL REFERENCES orders (id),
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS outbox_messages (
+    id               BIGSERIAL PRIMARY KEY,
+    topic            TEXT NOT NULL,
+    message_key      TEXT NOT NULL,
+    payload          JSONB NOT NULL,
+    publish_attempts INTEGER NOT NULL DEFAULT 0,
+    published_at     TIMESTAMPTZ,
+    last_attempt_at  TIMESTAMPTZ,
+    last_error       TEXT,
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_outbox_messages_unpublished
+    ON outbox_messages (published_at, id) WHERE published_at IS NULL;

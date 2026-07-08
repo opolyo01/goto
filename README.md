@@ -54,6 +54,16 @@ curl -X POST "http://localhost:4003/dinner-rush?multiplier=10&durationMs=60000"
 curl -X POST "http://localhost:4003/control?running=false"   # pause
 ```
 
+**Order ingress contract:** `POST /orders` now requires either an
+`Idempotency-Key` header or an explicit `id` in the request body. The load
+generator provides both automatically. A manual example:
+```
+curl -X POST http://localhost:4000/orders \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: demo-order-123' \
+  -d '{"customerId":"customer-1","restaurantId":"restaurant-2","items":[{"name":"Burger","qty":2,"priceCents":999}]}'
+```
+
 ## Triggering failures
 
 **Break a downstream system** (dashboard has a button per system, or):
@@ -87,25 +97,29 @@ no order should be lost or stuck forever.
   dedup count (idempotency actually kicking in), outage toggle.
 - **Recent activity**: live event feed, including failed-attempt log lines and a
   one-click "Retry" for orders that gave up.
+- **Container health**: `docker compose ps` should show `healthy` for `api`,
+  `worker`, both sims, Kafka, and Postgres; the worker now exposes its own
+  internal `/health` endpoint so a stuck consumer is visible as unhealthy.
 
 ## Architecture
 
 ```
-load-generator ──POST /orders──▶ api ──INSERT──▶ postgres (orders, order_events)
+load-generator ──POST /orders──▶ api ──tx──▶ postgres (orders, order_events,
+                                   │          order_requests, outbox_messages)
                                    │                        ▲
-                                   └──produce──▶ kafka       │  (business state,
-                                     orders.incoming         │   queryable by the
-                                        │                    │   dashboard)
-                                        ▼                    │
-                              worker (N replicas) ───────────┘
+                                   └──outbox publish──────▶ kafka             │
+                                      orders.incoming       │  (business state,
+                                        │                   │   queryable by the
+                                        ▼                   │   dashboard)
+                              worker (N replicas) ──────────┘
                                  │  runs a LangGraph StateGraph per order,
                                  │  checkpointed into postgres (thread_id = order)
                                  ├──HTTP──▶ restaurant-sim (flaky)
                                  ├──HTTP──▶ courier-sim (flaky)
-                                 └──produce──▶ kafka pipeline.events
-                                                    │
-                                                    ▼
-                                        api (SSE fan-out) ──▶ dashboard (React)
+                                 └──tx + outbox publish──▶ kafka pipeline.events
+                                                             │
+                                                             ▼
+                                                 api (SSE fan-out) ──▶ dashboard
 ```
 
 - **Order lifecycle**: `PLACED → CONFIRMED → PREPARING → READY →
@@ -116,11 +130,20 @@ load-generator ──POST /orders──▶ api ──INSERT──▶ postgres (o
   means. `order_events` is an append-only audit trail (every attempt, success
   or failure, gets a row), which is what lets you prove after a chaos run that
   nothing was silently dropped.
+- **Ingress idempotency** lives at the API boundary. Every create-order request
+  must have a stable identity (`Idempotency-Key` or explicit order ID); the API
+  stores that in `order_requests` and will return the original order on retry,
+  while rejecting reuse of the same key for a different payload.
 - **Kafka `orders.incoming`**, keyed by `order_id`, is the trigger queue: "go
   advance this order." Keying by order ID means every message for a given
   order lands on the same partition, so Kafka itself guarantees only one
   consumer is ever advancing a given order at a time — that's the main reason
   Kafka was picked over, say, a plain work-stealing queue.
+- **Outbox publishing** decouples business correctness from Kafka availability.
+  Order creation, retries, and worker state transitions are committed to
+  Postgres first, with Kafka messages recorded in `outbox_messages` and
+  published asynchronously. If Kafka blips, orders are delayed rather than
+  lost or incorrectly marked failed.
 - **LangGraph** owns per-order orchestration. Each stage is a graph node that
   makes one downstream HTTP call; nodes carry a `RetryPolicy` (exponential
   backoff, several attempts) so LangGraph retries a flaky call automatically.
@@ -133,11 +156,11 @@ load-generator ──POST /orders──▶ api ──INSERT──▶ postgres (o
   redelivered call that already succeeded once returns the cached result
   instead of dispatching a second courier or double-confirming an order — the
   dashboard's "deduped" counter is this mechanism actually firing.
-- **`attempt_count`** on the order row is a global circuit breaker (default
-  cap 20) independent of any single LangGraph run — it survives worker
-  crashes and Kafka redeliveries, so a genuinely poison order still gets
-  marked `FAILED` and surfaced (with a "Retry" button), instead of retrying
-  forever.
+- **`attempt_count`** on the order row is a global failed-attempt circuit
+  breaker (default cap 20) independent of any single LangGraph run — it
+  survives worker crashes and Kafka redeliveries, so a genuinely poison order
+  still gets marked `FAILED` and surfaced (with a "Retry" button), instead of
+  retrying forever.
 - **Workers process orders concurrently**, not one Kafka message at a time —
   each replica pulls a batch and runs up to `WORKER_CONCURRENCY` (default 30)
   order-graphs in parallel, since each one spends almost all its time waiting
@@ -147,6 +170,10 @@ load-generator ──POST /orders──▶ api ──INSERT──▶ postgres (o
   load-generator and chaos-outage controls are called directly from the
   browser against each service's published port (no proxying through the
   API) to keep the demo controls trivially inspectable.
+- **Health signals** now include more than DB reachability: the API healthcheck
+  tracks its event-consumer / outbox / snapshot tasks, and the worker has a
+  dedicated internal health endpoint that verifies its Kafka consumer and
+  outbox publisher loops are still ticking.
 
 ## Key decisions & trade-offs
 
@@ -187,6 +214,10 @@ load-generator ──POST /orders──▶ api ──INSERT──▶ postgres (o
   (visible, queryable, retryable from the dashboard) rather than routed to a
   DLQ topic. Simpler for this scope; a DLQ topic would matter more with
   multiple consumers needing to react to failures independently.
+- **Outbox over inline publish.** Slightly more schema and background-loop
+  complexity, but it closes the hole where "DB commit succeeded, Kafka send
+  failed" could otherwise lose an order or falsely mark a good transition as
+  failed.
 - **React dashboard, Python everywhere else.** The take-home is full-stack by
   requirement, but the orchestration/pipeline logic is where the interesting
   engineering is, so that's all Python (FastAPI, LangGraph, aiokafka); the

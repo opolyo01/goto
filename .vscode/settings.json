@@ -1,0 +1,13 @@
+{
+  "python.defaultInterpreterPath": "${workspaceFolder}/.venv/bin/python",
+  "python.terminal.activateEnvironment": true,
+  "python.analysis.extraPaths": [
+    "${workspaceFolder}/services/api/app",
+    "${workspaceFolder}/services/worker/app",
+    "${workspaceFolder}/services/courier-sim/app",
+    "${workspaceFolder}/services/restaurant-sim/app",
+    "${workspaceFolder}/services/load-generator/app"
+  ],
+  "typescript.tsdk": "dashboard/node_modules/typescript/lib",
+  "typescript.enablePromptUseWorkspaceTsdk": true
+}

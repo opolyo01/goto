@@ -1,5 +1,4 @@
 import re
-import uuid
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -24,6 +23,3 @@ class CreateOrderRequest(BaseModel):
         if v is not None and not UUID_RE.match(v):
             raise ValueError("id must be a UUID")
         return v
-
-    def resolved_id(self) -> str:
-        return self.id if self.id else str(uuid.uuid4())
