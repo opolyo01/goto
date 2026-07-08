@@ -1,0 +1,43 @@
+-- Order Pipeline schema.
+--
+-- `orders` is the single source of truth for order state. `version` is used
+-- for optimistic concurrency (compare-and-swap) so that a stage transition
+-- can only ever be applied once, even if the same pipeline job gets
+-- delivered more than once by the queue (at-least-once delivery).
+--
+-- `order_events` is an append-only audit trail: every attempted and
+-- successful transition is recorded, which is what lets the dashboard show
+-- a live activity feed and lets us prove, after the fact, that no order was
+-- silently dropped or double-processed.
+
+CREATE TABLE IF NOT EXISTS orders (
+    id               UUID PRIMARY KEY,
+    customer_id      TEXT NOT NULL,
+    restaurant_id    TEXT NOT NULL,
+    courier_id       TEXT,
+    items            JSONB NOT NULL,
+    total_cents      INTEGER NOT NULL,
+    status           TEXT NOT NULL DEFAULT 'PLACED',
+    version          INTEGER NOT NULL DEFAULT 0,
+    attempt_count    INTEGER NOT NULL DEFAULT 0,
+    cancel_requested BOOLEAN NOT NULL DEFAULT FALSE,
+    last_error       TEXT,
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at       TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_orders_status ON orders (status);
+CREATE INDEX IF NOT EXISTS idx_orders_created_at ON orders (created_at);
+
+CREATE TABLE IF NOT EXISTS order_events (
+    id           BIGSERIAL PRIMARY KEY,
+    order_id     UUID NOT NULL REFERENCES orders (id),
+    from_status  TEXT,
+    to_status    TEXT NOT NULL,
+    detail       TEXT,
+    worker_id    TEXT,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_order_events_order_id ON order_events (order_id);
+CREATE INDEX IF NOT EXISTS idx_order_events_created_at ON order_events (created_at);

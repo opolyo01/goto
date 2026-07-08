@@ -1,0 +1,205 @@
+# The Order Pipeline
+
+A food-delivery order pipeline: ingestion → fulfillment (flaky restaurant/courier
+systems) → delivery, with a live ops dashboard, a controllable load generator, and
+chaos hooks to break things on demand.
+
+Stack: **FastAPI** (ingestion/API), **LangGraph** (per-order workflow engine),
+**Kafka** (KRaft, single broker — the work queue and event bus), **Postgres**
+(business state + LangGraph checkpoints), **React** (dashboard), all wired with
+**docker-compose**.
+
+## Run it
+
+```
+docker compose up --build
+```
+
+First build takes a few minutes (Kafka image + Python/Node deps). Once healthy:
+
+| Service | URL | What it's for |
+|---|---|---|
+| Dashboard | http://localhost:5173 | Live ops view — start here |
+| API | http://localhost:4000 | Order ingestion, `/metrics`, `/stream` (SSE) |
+| Load generator | http://localhost:4003 | Order traffic control |
+| Restaurant sim | http://localhost:4001 | Flaky downstream #1 |
+| Courier sim | http://localhost:4002 | Flaky downstream #2 |
+| Postgres | localhost:5432 | `orders`/`postgres` |
+| Kafka | localhost:9092 | `orders.incoming`, `pipeline.events` topics |
+
+The load generator starts sending orders immediately at a low steady rate, so the
+dashboard has something to show right away.
+
+To run more worker replicas (more pipeline throughput):
+```
+docker compose up -d --scale worker=4
+```
+
+Base images are pulled from `mirror.gcr.io` (Google's public Docker Hub
+mirror) instead of `docker.io` directly — it's what this was built and
+tested against, and it sidesteps Docker Hub's rate limiting. Swap the `FROM`
+lines back to plain `python:3.12-slim` / `node:22-alpine` / `postgres:16-alpine`
+/ `apache/kafka:3.7.0` / `nginx:alpine` if you'd rather pull from Docker Hub.
+
+## Driving load
+
+**From the dashboard:** the "Load generator" panel has a rate slider and a
+"🔥 Cause dinner rush" button (8x traffic for 30s — click it more than once to
+stack a longer/heavier rush).
+
+**From the API directly:**
+```
+curl -X POST "http://localhost:4003/control?ratePerSecond=10"
+curl -X POST "http://localhost:4003/dinner-rush?multiplier=10&durationMs=60000"
+curl -X POST "http://localhost:4003/control?running=false"   # pause
+```
+
+## Triggering failures
+
+**Break a downstream system** (dashboard has a button per system, or):
+```
+curl -X POST http://localhost:4001/chaos/outage -H 'Content-Type: application/json' \
+  -d '{"enabled": true, "durationMs": 20000}'   # restaurant system down for 20s
+curl -X POST http://localhost:4002/chaos/outage -d '{"enabled": false}'  # restore courier system
+```
+Both sims also fail randomly on their own (~8-10% of calls) and add
+150ms-3.5s of random latency per call, even outside of an outage window —
+"flaky" is the steady state, not a special mode.
+
+**Kill a worker mid-flight** (the crash-recovery demo):
+```
+docker kill -s SIGKILL <container id of one order-pipeline-worker-* container>
+```
+`restart: unless-stopped` brings it back; meanwhile the other replica(s) pick up
+its in-flight work via Kafka's consumer-group rebalance. Watch `queue.lag` and
+`queue.activeWorkers` on the dashboard dip and recover, and `failed` stay flat —
+no order should be lost or stuck forever.
+
+## What to watch during the demo
+
+- **KPI row**: in-flight, delivered, failed, avg fulfillment time, queue lag,
+  active workers.
+- **Throughput chart**: placed vs. delivered vs. failed per minute — a burst shows
+  up as the blue line spiking ahead of green, then green catching up.
+- **Stage funnel**: where orders are piling up right now (a stuck stage under
+  chaos is very visible here).
+- **Downstream health panel**: per-system success rate, p50/p95 latency,
+  dedup count (idempotency actually kicking in), outage toggle.
+- **Recent activity**: live event feed, including failed-attempt log lines and a
+  one-click "Retry" for orders that gave up.
+
+## Architecture
+
+```
+load-generator ──POST /orders──▶ api ──INSERT──▶ postgres (orders, order_events)
+                                   │                        ▲
+                                   └──produce──▶ kafka       │  (business state,
+                                     orders.incoming         │   queryable by the
+                                        │                    │   dashboard)
+                                        ▼                    │
+                              worker (N replicas) ───────────┘
+                                 │  runs a LangGraph StateGraph per order,
+                                 │  checkpointed into postgres (thread_id = order)
+                                 ├──HTTP──▶ restaurant-sim (flaky)
+                                 ├──HTTP──▶ courier-sim (flaky)
+                                 └──produce──▶ kafka pipeline.events
+                                                    │
+                                                    ▼
+                                        api (SSE fan-out) ──▶ dashboard (React)
+```
+
+- **Order lifecycle**: `PLACED → CONFIRMED → PREPARING → READY →
+  OUT_FOR_DELIVERY → DELIVERED`, with `CANCELLED` (only from a cancellable
+  stage) and `FAILED` (attempts exhausted) as the other two terminal states.
+- **`orders` / `order_events` in Postgres** are the business source of truth —
+  what the dashboard queries, what "how many orders are in READY right now"
+  means. `order_events` is an append-only audit trail (every attempt, success
+  or failure, gets a row), which is what lets you prove after a chaos run that
+  nothing was silently dropped.
+- **Kafka `orders.incoming`**, keyed by `order_id`, is the trigger queue: "go
+  advance this order." Keying by order ID means every message for a given
+  order lands on the same partition, so Kafka itself guarantees only one
+  consumer is ever advancing a given order at a time — that's the main reason
+  Kafka was picked over, say, a plain work-stealing queue.
+- **LangGraph** owns per-order orchestration. Each stage is a graph node that
+  makes one downstream HTTP call; nodes carry a `RetryPolicy` (exponential
+  backoff, several attempts) so LangGraph retries a flaky call automatically.
+  The graph is checkpointed into Postgres per node (`thread_id = order_id`),
+  so if a worker process dies mid-call, whichever consumer picks up the
+  redelivered Kafka message resumes the *same* LangGraph thread from its last
+  completed node — not from scratch.
+- **Idempotency keys** (`{order_id}:{from}->{to}`) go out on every downstream
+  call. Both sims cache the result per key for 5 minutes, so a retried or
+  redelivered call that already succeeded once returns the cached result
+  instead of dispatching a second courier or double-confirming an order — the
+  dashboard's "deduped" counter is this mechanism actually firing.
+- **`attempt_count`** on the order row is a global circuit breaker (default
+  cap 20) independent of any single LangGraph run — it survives worker
+  crashes and Kafka redeliveries, so a genuinely poison order still gets
+  marked `FAILED` and surfaced (with a "Retry" button), instead of retrying
+  forever.
+- **Workers process orders concurrently**, not one Kafka message at a time —
+  each replica pulls a batch and runs up to `WORKER_CONCURRENCY` (default 30)
+  order-graphs in parallel, since each one spends almost all its time waiting
+  on downstream I/O. Offsets commit once the whole batch is done, so a crash
+  mid-batch redelivers the batch, not just one message.
+- **Dashboard** connects over SSE for live events + a 1s stats snapshot; the
+  load-generator and chaos-outage controls are called directly from the
+  browser against each service's published port (no proxying through the
+  API) to keep the demo controls trivially inspectable.
+
+## Key decisions & trade-offs
+
+- **Kafka over Redis Streams/SQS-style queues** — mainly for the
+  partition-per-order-key exclusivity guarantee described above, and because
+  it's a genuinely common choice for this kind of event-driven pipeline. Cost:
+  by far the heaviest piece of the stack to run (JVM, more moving parts) —
+  Redis Streams would have been lighter for a single-machine demo, and I'd
+  reach for that first as an actual startup's first pipeline.
+- **LangGraph as a durable state machine, not an LLM agent** — there's no
+  LLM anywhere in this system. I used LangGraph purely for its
+  checkpoint/resume and per-node retry-policy machinery, which map cleanly
+  onto "a multi-step workflow that must survive crashes without redoing
+  finished work." The trade-off: it pulls in a fairly large dependency (and
+  a mental model built for a different use case) to get durable-execution
+  semantics that a hand-rolled state machine + a saved "current stage"
+  column could also provide with fewer moving parts and more transparent
+  behavior. I'd defend this as a reasonable bet given the tech stack this
+  role leans on, not as the only sane choice.
+- **Postgres does double duty** (business tables + LangGraph checkpoints).
+  Simpler ops (one datastore to run/back up), but it means checkpoint-table
+  write volume and business-table write volume share the same instance —
+  fine at this scale, would split under real load.
+- **At-least-once, not exactly-once.** The system does not attempt exactly-once
+  delivery to the downstream systems — it's at-least-once delivery
+  (Kafka) + idempotent downstream calls + a CAS'd status column, which
+  composes to "effectively once" from the customer's perspective without
+  needing distributed transactions. Cost: every downstream call and every
+  order-status write has to be written idempotently by hand; nothing enforces
+  that globally.
+- **Two dedicated flaky-sim services instead of injecting failure in the
+  worker itself.** More realistic (they're separately deployable, separately
+  breakable services with their own health/metrics endpoints, closer to how
+  "some other team's API" actually behaves) and it's what makes the "break
+  something on purpose" demo point at a specific, addressable target instead
+  of a flag inside the worker.
+- **No dead-letter topic.** Given up orders are marked `FAILED` in Postgres
+  (visible, queryable, retryable from the dashboard) rather than routed to a
+  DLQ topic. Simpler for this scope; a DLQ topic would matter more with
+  multiple consumers needing to react to failures independently.
+- **React dashboard, Python everywhere else.** The take-home is full-stack by
+  requirement, but the orchestration/pipeline logic is where the interesting
+  engineering is, so that's all Python (FastAPI, LangGraph, aiokafka); the
+  dashboard is React because a live, smoothly-updating ops view is a much
+  better fit for a component-driven UI library with real state management
+  than server-rendered templates would be for this specific piece.
+- **Custom hand-rolled SVG charts, no charting library.** Small, fully
+  under my control (colorblind-safe palette, light/dark mode, hover
+  tooltips), and the dashboard's needs (a stage bar chart, a 3-series line
+  chart) didn't justify a dependency.
+- **What I'd add next**: Prometheus/Grafana for infra-level metrics (the
+  dashboard today surfaces business + queue metrics, not container-level
+  CPU/memory); a dead-letter topic once there's more than one consumer of
+  "this order gave up"; horizontal Postgres read replicas if the dashboard's
+  polling became a bottleneck; property-based tests around the state machine
+  transitions and the idempotency cache.
