@@ -8,6 +8,16 @@
     "${workspaceFolder}/services/restaurant-sim/app",
     "${workspaceFolder}/services/load-generator/app"
   ],
-  "typescript.tsdk": "dashboard/node_modules/typescript/lib",
-  "typescript.enablePromptUseWorkspaceTsdk": true
+  "js/ts.tsdk.path": "dashboard/node_modules/typescript/lib",
+  "js/ts.tsdk.promptToUseWorkspaceVersion": true,
+  "python.testing.unittestEnabled": true,
+  "python.testing.pytestEnabled": false,
+  "python.testing.unittestArgs": [
+    "-v",
+    "-s",
+    "./tests",
+    "-p",
+    "test_*.py"
+  ],
+  "python.testing.cwd": "${workspaceFolder}"
 }

@@ -10,3 +10,6 @@ dashboard/dist/
 *.tsbuildinfo
 __pycache__/
 *.py[cod]
+.vscode/
+docs/
+SKILLS.md
