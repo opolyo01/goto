@@ -13,3 +13,6 @@ __pycache__/
 .vscode/
 docs/
 SKILLS.md
+# Added by Braintrust Wizard
+.env.braintrust
+.braintrust.json

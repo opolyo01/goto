@@ -114,7 +114,7 @@ export default function App() {
         </div>
       </div>
 
-      <div className="footer-note">Order Pipeline take-home — FastAPI + LangGraph + Kafka + Postgres, single-machine docker-compose.</div>
+      <div className="footer-note">Order Pipeline — AI-assisted operations with FastAPI + LangGraph + Kafka + Postgres.</div>
     </div>
   );
 }

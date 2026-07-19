@@ -33,7 +33,27 @@ export function ActivityFeed({ events, onChanged }: Props) {
               <td>
                 <span className={`badge ${e.to_status}`}>{e.to_status}</span>
               </td>
-              <td style={{ color: "var(--text-secondary)", maxWidth: 320 }}>{e.detail}</td>
+              <td style={{ color: "var(--text-secondary)", maxWidth: 360 }}>
+                {e.detail}
+                {e.to_status === "FAILED" && e.ai_diagnosis && (
+                  <div className="ai-diagnosis">
+                    <div className="ai-diagnosis-title">
+                      <span>AI diagnosis</span>
+                      <span className="ai-confidence">
+                        {Math.round(e.ai_diagnosis.confidence * 100)}% confidence
+                      </span>
+                    </div>
+                    <div className="ai-summary">{e.ai_diagnosis.summary}</div>
+                    <div className="ai-meta">
+                      {e.ai_diagnosis.category.replace(/_/g, " ")} ·{" "}
+                      {e.ai_diagnosis.retry_recommended ? "retry appears safe" : "review before retry"}
+                    </div>
+                    <div className="ai-action">
+                      <strong>Suggested action:</strong> {e.ai_diagnosis.recommended_action}
+                    </div>
+                  </div>
+                )}
+              </td>
               <td className="mono">{timeAgo(e.created_at)}</td>
               <td>
                 {e.order_status === "FAILED" && (

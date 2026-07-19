@@ -146,6 +146,21 @@ async def get_order_events(order_id, limit=50):
         return await cur.fetchall()
 
 
+async def get_latest_failure_diagnosis(order_id):
+    async with pool.connection() as conn:
+        cur = await conn.execute(
+            """
+            SELECT *
+            FROM order_failure_diagnoses
+            WHERE order_id = %s
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            (order_id,),
+        )
+        return await cur.fetchone()
+
+
 async def list_orders(status=None, limit=50):
     async with pool.connection() as conn:
         if status:
@@ -161,8 +176,18 @@ async def recent_events(limit=40):
     async with pool.connection() as conn:
         cur = await conn.execute(
             """
-            SELECT e.*, o.status AS order_status, o.customer_id, o.restaurant_id
-            FROM order_events e JOIN orders o ON o.id = e.order_id
+            SELECT e.*, o.status AS order_status, o.customer_id, o.restaurant_id,
+                   d.diagnosis AS ai_diagnosis, d.model AS ai_model,
+                   d.created_at AS ai_diagnosed_at
+            FROM order_events e
+            JOIN orders o ON o.id = e.order_id
+            LEFT JOIN LATERAL (
+                SELECT diagnosis, model, created_at
+                FROM order_failure_diagnoses
+                WHERE order_id = o.id
+                ORDER BY id DESC
+                LIMIT 1
+            ) d ON TRUE
             ORDER BY e.id DESC LIMIT %s
             """,
             (limit,),

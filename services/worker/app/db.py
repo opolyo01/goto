@@ -1,6 +1,7 @@
 import os
 
 from psycopg.rows import dict_row
+from psycopg.types.json import Json
 from psycopg_pool import AsyncConnectionPool
 
 from shared_runtime.db_support import ensure_runtime_schema, publish_outbox_batch as publish_outbox_batch_shared
@@ -122,6 +123,58 @@ async def mark_failed(order_id: str, error_message: str, worker_id: str):
                     {"orderId": order_id, "fromStatus": from_status, "toStatus": "FAILED", "detail": detail},
                 )
             return row
+
+
+async def get_failure_context(order_id: str, event_limit: int = 12) -> dict | None:
+    """Return a data-minimized, chronological context for AI interpretation."""
+
+    async with pool.connection() as conn:
+        order_cur = await conn.execute(
+            "SELECT id, status, attempt_count, last_error, version, created_at, updated_at "
+            "FROM orders WHERE id = %s",
+            (order_id,),
+        )
+        order = await order_cur.fetchone()
+        if not order:
+            return None
+
+        events_cur = await conn.execute(
+            """
+            SELECT from_status, to_status, detail, created_at
+            FROM (
+                SELECT from_status, to_status, detail, created_at, id
+                FROM order_events
+                WHERE order_id = %s
+                ORDER BY id DESC
+                LIMIT %s
+            ) recent
+            ORDER BY id ASC
+            """,
+            (order_id, event_limit),
+        )
+        events = await events_cur.fetchall()
+        return {"order": order, "recent_events": events}
+
+
+async def persist_failure_diagnosis(
+    order_id: str,
+    order_version: int,
+    model: str,
+    prompt_version: str,
+    diagnosis: dict,
+):
+    async with pool.connection() as conn:
+        cur = await conn.execute(
+            """
+            INSERT INTO order_failure_diagnoses
+                (order_id, order_version, model, prompt_version, diagnosis)
+            VALUES (%s, %s, %s, %s, %s)
+            ON CONFLICT (order_id, order_version) DO NOTHING
+            RETURNING *
+            """,
+            (order_id, order_version, model, prompt_version, Json(diagnosis)),
+        )
+        return await cur.fetchone()
 
 
 async def publish_outbox_batch(send_message, limit: int = 100) -> dict:

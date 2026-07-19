@@ -346,6 +346,52 @@ table.activity tr:last-child td {
   color: var(--text-secondary);
 }
 
+.ai-diagnosis {
+  margin-top: 7px;
+  padding: 8px 9px;
+  border: 1px solid color-mix(in srgb, var(--series-blue) 35%, var(--border));
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--series-blue) 7%, var(--surface-1));
+  color: var(--text-secondary);
+}
+
+.ai-diagnosis-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 4px;
+  color: var(--series-blue);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.ai-confidence {
+  color: var(--text-muted);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.ai-summary {
+  color: var(--text-primary);
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.ai-meta {
+  margin-top: 3px;
+  color: var(--text-muted);
+  font-size: 10px;
+  text-transform: capitalize;
+}
+
+.ai-action {
+  margin-top: 5px;
+  line-height: 1.4;
+}
+
 .footer-note {
   color: var(--text-muted);
   font-size: 11px;

@@ -141,8 +141,11 @@ async def get_order_endpoint(order_id: str):
     order = await db.get_order(order_id)
     if not order:
         raise HTTPException(404, "not found")
-    events = await db.get_order_events(order_id)
-    return {"order": order, "events": events}
+    events, diagnosis = await asyncio.gather(
+        db.get_order_events(order_id),
+        db.get_latest_failure_diagnosis(order_id),
+    )
+    return {"order": order, "events": events, "aiDiagnosis": diagnosis}
 
 
 @app.post("/orders/{order_id}/cancel")

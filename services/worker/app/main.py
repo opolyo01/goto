@@ -6,11 +6,12 @@ from dataclasses import dataclass
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import braintrust
 from aiokafka import AIOKafkaConsumer
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from shared_runtime.runtime_support import ServiceRuntimeState, run_outbox_publisher_forever, seconds_since
 
-from . import db
+from . import ai_diagnosis, db
 from .constants import CONSUMER_GROUP, MAX_ATTEMPTS, ORDERS_TOPIC, TERMINAL_STAGES
 from .graph import build_graph
 from .kafka_io import close_producer, init_producer, producer_is_ready, send_message
@@ -36,6 +37,71 @@ class RuntimeState(ServiceRuntimeState):
 
 
 runtime = RuntimeState()
+
+
+@braintrust.traced(name="load_failure_context", type="tool")
+async def load_failure_context(order_id: str):
+    return await db.get_failure_context(order_id)
+
+
+@braintrust.traced(name="persist_failure_diagnosis", type="tool")
+async def persist_failure_diagnosis(
+    order_id: str,
+    order_version: int,
+    diagnosis: ai_diagnosis.FailureDiagnosis,
+):
+    return await db.persist_failure_diagnosis(
+        order_id,
+        order_version,
+        ai_diagnosis.MODEL,
+        ai_diagnosis.PROMPT_VERSION,
+        diagnosis.model_dump(mode="json"),
+    )
+
+
+async def diagnose_failed_order(failed_order: dict | None):
+    """Add advisory AI interpretation after FAILED is durably persisted.
+
+    Diagnosis is deliberately fail-open: model availability must never change
+    the order's source-of-truth status or prevent Kafka progress.
+    """
+
+    if not failed_order or not ai_diagnosis.is_enabled():
+        return
+
+    ai_diagnosis.configure_tracing()
+    await diagnose_failed_order_traced(failed_order)
+
+
+@braintrust.traced(name="diagnose_failed_order")
+async def diagnose_failed_order_traced(failed_order: dict):
+    order_id = str(failed_order["id"])
+    braintrust.current_span().log(
+        metadata={
+            "service": "worker",
+            "feature": "failed-order-diagnosis",
+            "order_id": order_id,
+            "order_version": failed_order["version"],
+            "model": ai_diagnosis.MODEL,
+            "prompt_version": ai_diagnosis.PROMPT_VERSION,
+        },
+        tags=["failed-order", "ai-diagnosis"],
+    )
+    try:
+        context = await load_failure_context(order_id)
+        if not context:
+            return
+        diagnosis = await ai_diagnosis.diagnose_failure(context)
+        if diagnosis is None:
+            return
+        await persist_failure_diagnosis(
+            order_id,
+            failed_order["version"],
+            diagnosis,
+        )
+        print(f"[{WORKER_ID}] AI diagnosis stored for failed order {order_id}")
+    except Exception as exc:
+        print(f"[{WORKER_ID}] AI diagnosis failed for order {order_id}: {exc}")
 
 
 def worker_health_payload() -> tuple[int, dict]:
@@ -98,9 +164,10 @@ async def run_order(compiled_graph, order_id: str, thread_id: str):
         return  # stale redelivery of a message for an order already finished
 
     if order["attempt_count"] >= MAX_ATTEMPTS:
-        await db.mark_failed(
+        failed_order = await db.mark_failed(
             order_id, f"gave up after {order['attempt_count']} attempts: {order['last_error']}", WORKER_ID
         )
+        await diagnose_failed_order(failed_order)
         return
 
     config = {"configurable": {"thread_id": thread_id}}
@@ -124,7 +191,8 @@ async def run_order(compiled_graph, order_id: str, thread_id: str):
     except Exception as exc:
         runtime.last_processing_error = str(exc)
         print(f"[{WORKER_ID}] order {order_id} graph run failed: {exc}")
-        await db.mark_failed(order_id, str(exc), WORKER_ID)
+        failed_order = await db.mark_failed(order_id, str(exc), WORKER_ID)
+        await diagnose_failed_order(failed_order)
 
 
 async def process_one(sem: asyncio.Semaphore, compiled_graph, order_id: str, thread_id: str):

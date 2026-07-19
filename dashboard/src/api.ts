@@ -56,6 +56,25 @@ export interface OrderEvent {
   order_status?: string;
   customer_id?: string;
   restaurant_id?: string;
+  ai_diagnosis?: FailureDiagnosis | null;
+  ai_model?: string | null;
+  ai_diagnosed_at?: string | null;
+}
+
+export interface FailureDiagnosis {
+  category:
+    | "transient_downstream"
+    | "persistent_downstream"
+    | "invalid_order_data"
+    | "workflow_bug"
+    | "infrastructure"
+    | "unknown";
+  summary: string;
+  likely_cause: string;
+  evidence: string[];
+  recommended_action: string;
+  retry_recommended: boolean;
+  confidence: number;
 }
 
 export interface SimStats {
