@@ -6,14 +6,42 @@ chaos hooks to break things on demand.
 
 Stack: **FastAPI** (ingestion/API), **LangGraph** (per-order workflow engine),
 **Kafka** (KRaft, single broker — the work queue and event bus), **Postgres**
-(business state + LangGraph checkpoints), **React** (dashboard), all wired with
-**docker-compose**.
+(business state + LangGraph checkpoints), **OpenAI** (structured failed-order
+diagnosis), **React** (dashboard), all wired with **docker-compose**.
 
 ## Run it
 
 ```
 docker compose up --build
 ```
+
+The order pipeline does not require an API key. To enable AI diagnosis for
+orders that reach `FAILED`, export a key before starting the stack:
+
+```
+export OPENAI_API_KEY="your-key"
+export OPENAI_MODEL="gpt-4o-mini"
+docker compose up --build
+```
+
+`OPENAI_MODEL` defaults to `gpt-4o-mini` and can be overridden. The model is
+advisory: it cannot retry or mutate an order, and model/API failures never
+change the order's durable `FAILED` status.
+
+To send production diagnosis traces to Braintrust, load the key created by the
+Braintrust wizard and identify the target project before starting Compose:
+
+```
+set -a
+source .env.braintrust
+set +a
+export BRAINTRUST_PROJECT_ID="73377087-aee6-4491-9ac6-31789560e8cb"
+docker compose up --build
+```
+
+Each failed order appears as a `diagnose_failed_order` trace containing
+`load_failure_context` and `persist_failure_diagnosis` tool spans plus a nested
+OpenAI LLM span with latency, token usage, cache metrics, and estimated cost.
 
 First build takes a few minutes (Kafka image + Python/Node deps). Once healthy:
 
@@ -76,6 +104,40 @@ Both sims also fail randomly on their own (~8-10% of calls) and add
 150ms-3.5s of random latency per call, even outside of an outage window —
 "flaky" is the steady state, not a special mode.
 
+## Evaluate the AI diagnosis
+
+The Braintrust eval calls the same `diagnose_failure()` function used by the
+worker against eight curated failure cases. The dataset covers downstream
+timeouts and auth failures, invalid order data, workflow bugs, infrastructure
+outages, insufficient evidence, and a prompt-injection attempt embedded in an
+error message.
+
+Install the eval-only dependency set and run an experiment:
+
+```
+.venv/bin/pip install -r evals/requirements.txt
+export OPENAI_API_KEY="your-openai-key"
+export OPENAI_MODEL="gpt-4o-mini"
+export BRAINTRUST_API_KEY="your-braintrust-key"
+export BRAINTRUST_PROJECT="My Project"
+.venv/bin/braintrust eval evals/eval_failure_diagnosis.py
+```
+
+Braintrust records separate scores for category accuracy, retry-decision
+accuracy, structured-output validity, and uncertainty calibration. Experiment
+metadata includes the OpenAI model, prompt version, and dataset version, so
+prompt/model changes can be compared rather than judged from a few examples.
+
+To exercise the eval locally without uploading an experiment to Braintrust:
+
+```
+.venv/bin/braintrust eval --no-send-logs evals/eval_failure_diagnosis.py
+```
+
+The local mode still calls the configured OpenAI model. Optional controls are
+`BRAINTRUST_PROJECT`, `BRAINTRUST_EVAL_CONCURRENCY`, and
+`BRAINTRUST_TRIAL_COUNT`.
+
 **Kill a worker mid-flight** (the crash-recovery demo):
 ```
 docker kill -s SIGKILL <container id of one order-pipeline-worker-* container>
@@ -96,7 +158,9 @@ no order should be lost or stuck forever.
 - **Downstream health panel**: per-system success rate, p50/p95 latency,
   dedup count (idempotency actually kicking in), outage toggle.
 - **Recent activity**: live event feed, including failed-attempt log lines and a
-  one-click "Retry" for orders that gave up.
+  one-click "Retry" for orders that gave up. With `OPENAI_API_KEY` configured,
+  terminal failures also show a structured AI diagnosis and suggested operator
+  action.
 - **Container health**: `docker compose ps` should show `healthy` for `api`,
   `worker`, both sims, Kafka, and Postgres; the worker now exposes its own
   internal `/health` endpoint so a stuck consumer is visible as unhealthy.
@@ -116,6 +180,7 @@ load-generator ──POST /orders──▶ api ──tx──▶ postgres (order
                                  │  checkpointed into postgres (thread_id = order)
                                  ├──HTTP──▶ restaurant-sim (flaky)
                                  ├──HTTP──▶ courier-sim (flaky)
+                                 ├──on FAILED──▶ OpenAI structured diagnosis
                                  └──tx + outbox publish──▶ kafka pipeline.events
                                                              │
                                                              ▼
@@ -161,6 +226,17 @@ load-generator ──POST /orders──▶ api ──tx──▶ postgres (order
   survives worker crashes and Kafka redeliveries, so a genuinely poison order
   still gets marked `FAILED` and surfaced (with a "Retry" button), instead of
   retrying forever.
+- **AI failure interpretation is structured and advisory.** Once `FAILED` is
+  committed, the worker sends a data-minimized order/event history to the
+  OpenAI Responses API and validates the result against a Pydantic schema. The
+  category, evidence, confidence, retry recommendation, and suggested action
+  are saved in `order_failure_diagnoses`. They are displayed to operators but
+  never execute an action. Missing credentials, timeouts, or model failures
+  fail open so deterministic order processing remains independent of AI.
+- **Braintrust evaluates the AI boundary offline.** Curated cases and
+  deterministic code scorers measure the classification and retry advice that
+  operators depend on. The production worker uses the Braintrust SDK only for
+  optional tracing; the datasets and eval runner remain isolated under `evals/`.
 - **Workers process orders concurrently**, not one Kafka message at a time —
   each replica pulls a batch and runs up to `WORKER_CONCURRENCY` (default 30)
   order-graphs in parallel, since each one spends almost all its time waiting
@@ -183,16 +259,18 @@ load-generator ──POST /orders──▶ api ──tx──▶ postgres (order
   by far the heaviest piece of the stack to run (JVM, more moving parts) —
   Redis Streams would have been lighter for a single-machine demo, and I'd
   reach for that first as an actual startup's first pipeline.
-- **LangGraph as a durable state machine, not an LLM agent** — there's no
-  LLM anywhere in this system. I used LangGraph purely for its
+- **LangGraph remains a durable state machine, not an LLM agent.** I use
+  LangGraph purely for its
   checkpoint/resume and per-node retry-policy machinery, which map cleanly
   onto "a multi-step workflow that must survive crashes without redoing
   finished work." The trade-off: it pulls in a fairly large dependency (and
   a mental model built for a different use case) to get durable-execution
   semantics that a hand-rolled state machine + a saved "current stage"
   column could also provide with fewer moving parts and more transparent
-  behavior. I'd defend this as a reasonable bet given the tech stack this
-  role leans on, not as the only sane choice.
+  behavior. The LLM is deliberately outside the control path and interprets
+  terminal failures for operators; it cannot decide or perform workflow
+  transitions. This keeps probabilistic advice separate from deterministic
+  fulfillment correctness.
 - **Postgres does double duty** (business tables + LangGraph checkpoints).
   Simpler ops (one datastore to run/back up), but it means checkpoint-table
   write volume and business-table write volume share the same instance —

@@ -119,6 +119,17 @@ services:
       MAX_ATTEMPTS: "20"
       WORKER_CONCURRENCY: "30"
       WORKER_HEALTH_PORT: "4004"
+      # Optional: without a key the core pipeline runs normally and simply
+      # skips AI interpretation of failed orders.
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o-mini}
+      OPENAI_TIMEOUT_SECONDS: ${OPENAI_TIMEOUT_SECONDS:-15}
+      # Optional production tracing. Source .env.braintrust before starting
+      # Compose, or export these values in the shell.
+      BRAINTRUST_API_KEY: ${BRAINTRUST_API_KEY:-}
+      BRAINTRUST_PROJECT: ${BRAINTRUST_PROJECT:-My Project}
+      BRAINTRUST_PROJECT_ID: ${BRAINTRUST_PROJECT_ID:-}
+      BRAINTRUST_API_URL: ${BRAINTRUST_API_URL:-https://api.braintrust.dev}
     depends_on:
       postgres:
         condition: service_healthy
@@ -134,7 +145,7 @@ services:
       timeout: 5s
       retries: 10
     deploy:
-      replicas: 2
+      replicas: 4
     restart: unless-stopped
 
   load-generator:

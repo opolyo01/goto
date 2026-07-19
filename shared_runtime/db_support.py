@@ -30,6 +30,19 @@ RUNTIME_MIGRATIONS = [
     "ALTER TABLE orders ADD COLUMN IF NOT EXISTS cancel_requested BOOLEAN NOT NULL DEFAULT FALSE",
     "ALTER TABLE orders ADD COLUMN IF NOT EXISTS last_error TEXT",
     "ALTER TABLE order_events ADD COLUMN IF NOT EXISTS worker_id TEXT",
+    """
+    CREATE TABLE IF NOT EXISTS order_failure_diagnoses (
+        id             BIGSERIAL PRIMARY KEY,
+        order_id       UUID NOT NULL REFERENCES orders (id),
+        order_version  INTEGER NOT NULL,
+        model           TEXT NOT NULL,
+        prompt_version  TEXT NOT NULL,
+        diagnosis       JSONB NOT NULL,
+        created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+        UNIQUE (order_id, order_version)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_order_failure_diagnoses_order_id ON order_failure_diagnoses (order_id, created_at DESC)",
 ]
 
 

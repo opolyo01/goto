@@ -63,3 +63,21 @@ CREATE TABLE IF NOT EXISTS outbox_messages (
 
 CREATE INDEX IF NOT EXISTS idx_outbox_messages_unpublished
     ON outbox_messages (published_at, id) WHERE published_at IS NULL;
+
+-- AI interpretations are advisory artifacts, kept separately from the
+-- source-of-truth order state. `order_version` makes the write idempotent for
+-- one particular transition to FAILED while retaining diagnoses from later
+-- manual retry cycles.
+CREATE TABLE IF NOT EXISTS order_failure_diagnoses (
+    id             BIGSERIAL PRIMARY KEY,
+    order_id       UUID NOT NULL REFERENCES orders (id),
+    order_version  INTEGER NOT NULL,
+    model           TEXT NOT NULL,
+    prompt_version  TEXT NOT NULL,
+    diagnosis       JSONB NOT NULL,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (order_id, order_version)
+);
+
+CREATE INDEX IF NOT EXISTS idx_order_failure_diagnoses_order_id
+    ON order_failure_diagnoses (order_id, created_at DESC);
